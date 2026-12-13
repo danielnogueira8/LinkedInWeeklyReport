@@ -4,6 +4,7 @@ import {
   isOwnPost,
   LeadSharkError,
   listAutomations,
+  listCapturedEmails,
   listComments,
   listPostsSince,
   normalizeComment,
@@ -518,5 +519,138 @@ describe("rate limits", () => {
     const unsaid = await listComments("key", "urn:li:activity:7516792741000007680", null).catch((error) => error);
     expect(unsaid).toMatchObject({ isRateLimited: true, retryAfterSeconds: undefined });
     expect(unsaid.message).toContain("Try again in a few minutes");
+  });
+});
+
+describe("captured emails", () => {
+  /** Answers each path with its body, and anything else with a 404. */
+  function route(bodies: Record<string, unknown>) {
+    const calls: URL[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: URL) => {
+        const at = new URL(url);
+        calls.push(at);
+        const body = bodies[at.pathname];
+        return body === undefined
+          ? new Response(JSON.stringify({ error: "Not found" }), { status: 404 })
+          : new Response(JSON.stringify(body));
+      }),
+    );
+    return calls;
+  }
+  const since = new Date("2026-12-06T21:00:00Z");
+  const onePage = (total: number) => ({ page: 1, limit: 50, total, total_pages: 1 });
+
+  it("reads the lead pages' emails and the email-gated links' captures since the start", async () => {
+    const calls = route({
+      // As GET /api/v1/pages documents it.
+      "/api/v1/pages": {
+        pages: [
+          { id: "page-1", title: "Playbook (cover image)", status: "published", stats: { total: 33 } },
+          { id: "page-empty", title: "Quiz", status: "draft", stats: { total: 0, fit: 0, maybe: 0, not: 0 } },
+        ],
+        pagination: onePage(2),
+      },
+      "/api/v1/pages/page-1/emails": {
+        page: { id: "page-1" },
+        total: 3,
+        emails: [
+          {
+            email: "Ahmed.Fahmy@example.com",
+            name: "ahmed fahmy",
+            phone: null,
+            country: "EG",
+            source: "gate",
+            created_at: "2026-12-13T10:00:00Z",
+          },
+          { email: "old@example.com", name: "Before the week", created_at: "2026-11-01T10:00:00Z" },
+          { email: "", name: "No email", created_at: "2026-12-13T10:00:00Z" },
+        ],
+      },
+      "/api/v1/links": {
+        links: [
+          // Captures through page-1, so they're in its list already.
+          { slug: "icolc8mkg0pd", url: "https://leads.sh/l/icolc8mkg0pd", requires_email: true, page_id: "page-1" },
+          { slug: "gated", url: "https://leads.sh/gated", requires_email: true, page_id: null },
+          { slug: "open", url: "https://leads.sh/open", requires_email: false },
+        ],
+        pagination: onePage(3),
+      },
+      "/api/v1/links/gated/events": {
+        slug: "gated",
+        events: [
+          {
+            id: "e1",
+            event_type: "email_capture",
+            email: "marek@inaq.sk",
+            name: "Marek Fisera",
+            country: "SK",
+            created_at: "2026-12-12T09:00:00Z",
+          },
+        ],
+        pagination: onePage(1),
+      },
+    });
+    expect(await listCapturedEmails("key", since)).toEqual([
+      {
+        email: "ahmed.fahmy@example.com",
+        name: "ahmed fahmy",
+        capturedAt: new Date("2026-12-13T10:00:00Z"),
+        source: "Playbook (cover image)",
+      },
+      {
+        email: "marek@inaq.sk",
+        name: "Marek Fisera",
+        capturedAt: new Date("2026-12-12T09:00:00Z"),
+        source: "leads.sh/gated",
+      },
+    ]);
+    // The empty page, the open link and the page's own link aren't read.
+    expect(calls.map((url) => url.pathname).sort()).toEqual([
+      "/api/v1/links",
+      "/api/v1/links/gated/events",
+      "/api/v1/pages",
+      "/api/v1/pages/page-1/emails",
+    ]);
+    const events = calls.find((url) => url.pathname.endsWith("/events"))!;
+    expect(Object.fromEntries(events.searchParams)).toEqual({ limit: "100", event_type: "email_capture", page: "1" });
+  });
+
+  it("is null for an account with nothing that captures emails, or a plain 403", async () => {
+    route({
+      "/api/v1/pages": { pages: [], pagination: onePage(0) },
+      "/api/v1/links": { links: [{ slug: "open", requires_email: false }], pagination: onePage(1) },
+    });
+    expect(await listCapturedEmails("key", since)).toBeNull();
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify({ error: "Forbidden" }), { status: 403 })),
+    );
+    expect(await listCapturedEmails("key", since)).toBeNull();
+  });
+
+  it("says when the account's plan doesn't include lead pages", async () => {
+    // LeadShark's answer to a key whose account isn't on Pro+ or Apex.
+    const planRequired = {
+      error: "This API requires a LeadShark Pro+ or Apex subscription",
+      details: { upgrade_url: "https://apex.leadshark.io/dashboard/settings" },
+      code: "plan_required",
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify(planRequired), { status: 403 })),
+    );
+    await expect(listCapturedEmails("key", since)).rejects.toMatchObject({
+      status: 403,
+      code: "plan_required",
+      isPlanGated: true,
+    });
+  });
+
+  it("fails on anything else, so the report can say the emails are missing", async () => {
+    mockFetch([{ error: "Rate limit exceeded" }], 429);
+    await expect(listCapturedEmails("key", since)).rejects.toMatchObject({ isRateLimited: true });
   });
 });

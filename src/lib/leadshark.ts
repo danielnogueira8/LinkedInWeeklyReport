@@ -53,6 +53,8 @@ export class LeadSharkError extends Error {
     readonly creator?: string,
     /** On a 429, how long LeadShark asked us to wait, when it said. */
     readonly retryAfterSeconds?: number,
+    /** LeadShark's own error code, like "plan_required". */
+    readonly code?: string,
   ) {
     super(creator ? `${message} (${creator})` : message);
     this.name = "LeadSharkError";
@@ -60,6 +62,11 @@ export class LeadSharkError extends Error {
 
   get isAuthError() {
     return this.status === 401 || this.status === 403;
+  }
+
+  /** The key works, but the account's plan doesn't include this (lead pages need Pro+ or Apex). */
+  get isPlanGated() {
+    return this.status === 403 && this.code === "plan_required";
   }
 
   /** Over LeadShark's limits: 250 requests an hour per key, 100 a minute, 6,000 a day. */
@@ -138,7 +145,8 @@ async function request(
               wait === undefined ? "in a few minutes" : `in ${Math.max(1, Math.ceil(wait / 60))} min`
             }`
           : `LeadShark returned ${res.status}${typeof detail === "string" ? `: ${detail}` : ""}`;
-    throw new LeadSharkError(message, res.status, undefined, wait);
+    const code = isObject(data) && typeof data.code === "string" ? data.code : undefined;
+    throw new LeadSharkError(message, res.status, undefined, wait, code);
   }
   return data;
 }
@@ -560,6 +568,122 @@ export async function scoreIcp(apiKey: string, people: IcpPerson[], icp: string)
     const fit = str(raw.fit ?? raw.label).toLowerCase();
     return id && fit ? [{ id, fit, pct: numeric(raw.pct), confidence: numeric(raw.confidence) }] : [];
   });
+}
+
+// Captured emails. A lead page (GET /api/v1/pages) gates a resource behind an email form and
+// /pages/:id/emails gives back everyone who filled it in, deduplicated. A leads.sh link can
+// also ask for an email without a page; its captures are its email_capture events.
+const LEAD_PAGES_PAGE_SIZE = 50;
+const LINKS_PAGE_SIZE = 100;
+const LINK_EVENTS_PAGE_SIZE = 100;
+const MAX_CAPTURE_PAGES = 20;
+// Pages and links are read a few at a time: there can be one link per lead-magnet post.
+const CAPTURE_CONCURRENCY = 4;
+
+export type CapturedEmail = {
+  email: string;
+  name: string;
+  capturedAt: Date;
+  /** The lead page's title, or the leads.sh link it came through. */
+  source: string;
+};
+
+/** Every item of a paginated list endpoint (`{ <key>: [...], pagination: { total_pages } }`). */
+async function listAllPages(apiKey: string, path: string, keys: string[], params: Record<string, string | number>) {
+  const items: unknown[] = [];
+  for (let page = 1; page <= MAX_CAPTURE_PAGES; page++) {
+    const data = await request(apiKey, path, { ...params, page });
+    const batch = firstArray(data, keys);
+    items.push(...batch);
+    const pagination = isObject(data) && isObject(data.pagination) ? data.pagination : null;
+    const hasMore =
+      pagination?.has_more === true || (typeof pagination?.total_pages === "number" && page < pagination.total_pages);
+    if (!hasMore || batch.length === 0) break;
+  }
+  return items;
+}
+
+/** Runs `task` over `items`, a few at a time, keeping their order. */
+async function inBatches<T, R>(items: T[], task: (item: T) => Promise<R>): Promise<R[]> {
+  const results: R[] = [];
+  for (let at = 0; at < items.length; at += CAPTURE_CONCURRENCY) {
+    results.push(...(await Promise.all(items.slice(at, at + CAPTURE_CONCURRENCY).map(task))));
+  }
+  return results;
+}
+
+export function normalizeCapturedEmail(raw: unknown, source: string): CapturedEmail | null {
+  if (!isObject(raw)) return null;
+  const lead = isObject(raw.lead) ? raw.lead : {};
+  const email = str(raw.email ?? lead.email)
+    .trim()
+    .toLowerCase();
+  const capturedAt = parseDate(raw.created_at ?? raw.captured_at ?? raw.createdAt ?? raw.timestamp);
+  if (!email.includes("@") || !capturedAt) return null;
+  return { email, name: str(raw.name ?? lead.name).trim(), capturedAt, source };
+}
+
+/**
+ * What `read` returns, or `fallback` when there's nothing to read, like a page or link deleted
+ * since it was listed. Anything else still throws, a plan without lead pages included, so the
+ * report can say why its emails are missing.
+ */
+async function orIfMissing<T>(read: Promise<T>, fallback: T): Promise<T> {
+  try {
+    return await read;
+  } catch (err) {
+    if (
+      err instanceof LeadSharkError &&
+      !err.isPlanGated &&
+      (err.status === 401 || err.status === 403 || err.status === 404)
+    ) {
+      return fallback;
+    }
+    throw err;
+  }
+}
+
+/**
+ * Emails the key owner captured since `since`, through their lead pages and email-gated
+ * leads.sh links. Null when they have neither, so there's nothing to report.
+ */
+export async function listCapturedEmails(apiKey: string, since: Date): Promise<CapturedEmail[] | null> {
+  const [pages, links] = await Promise.all([
+    orIfMissing(listAllPages(apiKey, "/api/v1/pages", ["pages", "items", "data"], { limit: LEAD_PAGES_PAGE_SIZE }), []),
+    orIfMissing(listAllPages(apiKey, "/api/v1/links", ["links", "items", "data"], { limit: LINKS_PAGE_SIZE }), []),
+  ]);
+  const leadPages = pages.filter(isObject).filter((page) => str(page.id));
+  // A link with a page captures through that page, so its emails are already in the page's list.
+  const gatedLinks = links
+    .filter(isObject)
+    .filter((link) => link.requires_email === true && !str(link.page_id) && str(link.slug));
+  if (leadPages.length === 0 && gatedLinks.length === 0) return null;
+
+  const fromPages = await inBatches(
+    // Pages whose stats say nobody has signed up yet have nothing to fetch.
+    leadPages.filter((page) => !isObject(page.stats) || numeric(page.stats.total) !== 0),
+    async (page) => {
+      const source = str(page.title ?? page.page_title).trim() || "Lead page";
+      const data = await orIfMissing(request(apiKey, `/api/v1/pages/${encodeURIComponent(str(page.id))}/emails`), null);
+      return firstArray(data, ["emails", "items", "data"]).map((raw) => normalizeCapturedEmail(raw, source));
+    },
+  );
+  const fromLinks = await inBatches(gatedLinks, async (link) => {
+    const source = str(link.url).replace(/^https?:\/\//, "") || `leads.sh/${str(link.slug)}`;
+    const events = await orIfMissing(
+      listAllPages(apiKey, `/api/v1/links/${encodeURIComponent(str(link.slug))}/events`, ["events", "items", "data"], {
+        limit: LINK_EVENTS_PAGE_SIZE,
+        event_type: "email_capture",
+      }),
+      [],
+    );
+    return events
+      .filter((event) => !isObject(event) || !event.event_type || event.event_type === "email_capture")
+      .map((raw) => normalizeCapturedEmail(raw, source));
+  });
+  return [...fromPages, ...fromLinks]
+    .flat()
+    .filter((captured): captured is CapturedEmail => captured !== null && captured.capturedAt >= since);
 }
 
 // Profile photos. The REST API has no "my profile" endpoint (/api/v1/me and the like are 404s)

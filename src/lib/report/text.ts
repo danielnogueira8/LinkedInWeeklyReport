@@ -1,4 +1,12 @@
-import { byRank, dmsOf, isJoint, type ReportData, type ReportPost, type ReportTotals } from "@/lib/report/build";
+import {
+  byRank,
+  dmsOf,
+  emailCount,
+  isJoint,
+  type ReportData,
+  type ReportPost,
+  type ReportTotals,
+} from "@/lib/report/build";
 import { formatPeriod, weekdayLong, weekdayShort, type Period } from "@/lib/period";
 
 const TOP_POSTS = 3;
@@ -48,13 +56,14 @@ export function postStatsLine(post: ReportPost, timezone: string) {
   return parts.join(" · ");
 }
 
-/** "35,814 impressions · 367 comments · 136 DMs", for a joint report's per-creator lines. */
-export function creatorStatsLine(totals: ReportTotals) {
+/** "35,814 impressions · 367 comments · 136 DMs · 12 emails captured", for a joint report's per-creator lines. */
+export function creatorStatsLine({ totals, emails }: { totals: ReportTotals; emails?: number }) {
   const dms = totals.firstDms + totals.followUps;
   return [
     plural(totals.impressions, "impression"),
     plural(totals.comments, "comment"),
     ...(dms > 0 ? [plural(dms, "DM")] : []),
+    ...(emails ? [`${plural(emails, "email")} captured`] : []),
   ].join(" · ");
 }
 
@@ -129,8 +138,11 @@ export function renderReportText(input: {
   const { clientName, period, data, highlights } = input;
   const lines = [`Performance report · ${clientName}`, formatPeriod(period, data.timezone), ""];
 
+  const emails = emailCount(data);
   if (data.posts.length === 0) {
     lines.push("No posts were published in this period.");
+    // Older posts' lead magnets can still bring emails in.
+    if (emails) lines.push("", `Emails captured: ${formatNumber(emails)}`);
     return lines.join("\n");
   }
 
@@ -140,12 +152,13 @@ export function renderReportText(input: {
     `Comments: ${formatNumber(data.totals.comments)}`,
     `Reposts: ${formatNumber(data.totals.reposts)}`,
     `DMs sent: ${dmsSummary(data)}`,
+    ...(emails === null ? [] : [`Emails captured: ${formatNumber(emails)}`]),
     "",
   );
 
   if (isJoint(data)) {
     lines.push("By creator:");
-    for (const creator of data.creators!) lines.push(`- ${creator.name}: ${creatorStatsLine(creator.totals)}`);
+    for (const creator of data.creators!) lines.push(`- ${creator.name}: ${creatorStatsLine(creator)}`);
     lines.push("");
   }
 

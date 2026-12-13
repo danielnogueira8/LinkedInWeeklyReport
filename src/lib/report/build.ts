@@ -1,4 +1,4 @@
-import type { LeadSharkAutomation, LeadSharkPost } from "@/lib/leadshark";
+import type { CapturedEmail, LeadSharkAutomation, LeadSharkPost } from "@/lib/leadshark";
 import { extractPostIds } from "@/lib/linkedin";
 import type { Period } from "@/lib/period";
 
@@ -29,7 +29,18 @@ export type ReportTotals = {
   followUps: number;
 };
 
-/** Everything a report renders from, stored as a snapshot so it can be re-rendered later. */
+/** Someone who gave their email through a creator's lead page or email-gated leads.sh link. */
+export type ReportEmail = {
+  email: string;
+  name: string;
+  capturedAt: string;
+  /** The lead page's title, or the leads.sh link. */
+  source: string;
+  /** Whose page or link it was. Set on joint reports. */
+  profileId?: string;
+  profileName?: string;
+};
+
 /** One post LeadShark sent for a creator, dated in the period, and whether the report counts it. */
 export type FeedItem = {
   id: string;
@@ -59,6 +70,7 @@ export type FeedCheck = {
   items: FeedItem[];
 };
 
+/** Everything a report renders from, stored as a snapshot so it can be re-rendered later. */
 export type ReportData = {
   timezone: string;
   totals: ReportTotals;
@@ -68,7 +80,12 @@ export type ReportData = {
   undatedPosts: number;
   warnings: string[];
   /** Per-creator totals. Present only on joint reports (two or more creators). */
-  creators?: Array<{ id: string; name: string; totals: ReportTotals }>;
+  creators?: Array<{ id: string; name: string; totals: ReportTotals; emails?: number }>;
+  /**
+   * Emails captured in the period, newest first, each email once per creator. Only when a
+   * creator has a lead page or an email-gated link (and on reports built since this was added).
+   */
+  emails?: ReportEmail[];
   /** What LeadShark returned for each creator (reports built before this was added have none). */
   feeds?: FeedCheck[];
 };
@@ -79,10 +96,17 @@ export type ReportSource = {
   posts: LeadSharkPost[];
   automations: LeadSharkAutomation[];
   feed?: FeedCheck;
+  /** Emails captured through their lead pages and links; null when they have none to capture with. */
+  emails?: CapturedEmail[] | null;
 };
 
 export function isJoint(data: Pick<ReportData, "creators">) {
   return (data.creators?.length ?? 0) > 1;
+}
+
+/** How many emails the report counts, or null when no creator captures emails. */
+export function emailCount(data: Pick<ReportData, "emails">) {
+  return data.emails ? data.emails.length : null;
 }
 
 export function dmsOf(post: Pick<ReportPost, "firstDms" | "followUps">) {
@@ -186,11 +210,45 @@ export function buildReportData(
     );
   }
 
+  // Each creator's captures in the period, once per email (someone who signed up twice, or on two
+  // of their pages, counts once). On a joint report an email counts for each creator it reached.
+  const capturedBy = new Map(
+    sources.flatMap((source) => {
+      if (!source.emails) return [];
+      const seen = new Set<string>();
+      const emails = source.emails
+        .filter((captured) => captured.capturedAt >= period.start && captured.capturedAt < period.end)
+        .sort((a, b) => a.capturedAt.getTime() - b.capturedAt.getTime())
+        .filter((captured) => !seen.has(captured.email) && seen.add(captured.email))
+        .map(
+          (captured): ReportEmail => ({
+            email: captured.email,
+            name: captured.name,
+            capturedAt: captured.capturedAt.toISOString(),
+            source: captured.source,
+            ...(sources.length > 1 && source.profile
+              ? { profileId: source.profile.id, profileName: source.profile.name }
+              : {}),
+          }),
+        );
+      return [[source, emails] as const];
+    }),
+  );
+  const emails = capturedBy.size
+    ? [...capturedBy.values()].flat().sort((a, b) => b.capturedAt.localeCompare(a.capturedAt))
+    : undefined;
+
   const creators =
     sources.length > 1
-      ? sources.flatMap(({ profile }) =>
-          profile
-            ? [{ ...profile, totals: totalsOf(reportPosts.filter((post) => post.profileId === profile.id)) }]
+      ? sources.flatMap((source) =>
+          source.profile
+            ? [
+                {
+                  ...source.profile,
+                  totals: totalsOf(reportPosts.filter((post) => post.profileId === source.profile!.id)),
+                  ...(capturedBy.has(source) ? { emails: capturedBy.get(source)!.length } : {}),
+                },
+              ]
             : [],
         )
       : undefined;
@@ -202,6 +260,7 @@ export function buildReportData(
     undatedPosts,
     warnings,
     ...(creators ? { creators } : {}),
+    ...(emails ? { emails } : {}),
     ...(feeds.length ? { feeds } : {}),
   };
 }

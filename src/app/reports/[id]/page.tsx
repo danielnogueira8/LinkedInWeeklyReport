@@ -12,7 +12,7 @@ import { ConfirmSubmit, CopyButton, HighlightsEditor, RegenerateButton } from "@
 import { button, card, cardHeader, cardTitle, pill } from "@/components/ui";
 import { getPreviousReport, getReportWithClient } from "@/lib/data";
 import { dayMonth, formatTimestamp, isPartial, isWeekReport, shortRange, weekdayShort } from "@/lib/period";
-import { dmsOf, isJoint, type ReportData, type ReportPost } from "@/lib/report/build";
+import { dmsOf, emailCount, isJoint, type ReportData, type ReportEmail, type ReportPost } from "@/lib/report/build";
 import { change, metricValue, type Metric } from "@/lib/report/compare";
 import { formatNumber, highlightsFor, plural, rankedPosts, renderReportText, topPosts } from "@/lib/report/text";
 
@@ -93,12 +93,72 @@ function CreatorBreakdown({ data, photos }: { data: ReportData; photos: Map<stri
                 </span>
                 <span className="block text-xs text-zinc-500">
                   {plural(creator.totals.comments, "comment")} · {plural(dms, "DM")}
+                  {creator.emails ? (
+                    <>
+                      {/* Own line on phones, so the creator's name keeps its room. */}
+                      <span className="hidden sm:inline"> · </span>
+                      <span className="block sm:inline">{plural(creator.emails, "email")}</span>
+                    </>
+                  ) : null}
                 </span>
               </span>
             </li>
           );
         })}
       </ul>
+    </section>
+  );
+}
+
+/** Who gave their email this week, through a lead page or an email-gated link. Not in the copy text or PDF. */
+function CapturedEmails({
+  emails,
+  timezone,
+  photos,
+}: {
+  emails: ReportEmail[];
+  timezone: string;
+  photos: Map<string, string | null>;
+}) {
+  return (
+    <section className={`${card} overflow-hidden`}>
+      <div className={cardHeader}>
+        <h2 className={cardTitle}>Emails captured</h2>
+        <span className="text-xs text-zinc-400">{emails.length}</span>
+      </div>
+      {emails.length === 0 ? (
+        <p className="px-5 py-8 text-center text-sm text-zinc-500">No emails were captured in this period.</p>
+      ) : (
+        <ul className="divide-y divide-zinc-100">
+          {emails.map((lead) => (
+            <li
+              key={`${lead.profileId ?? ""}:${lead.email}`}
+              className="grid grid-cols-[minmax(0,1fr)_auto] gap-x-4 px-5 py-3"
+            >
+              <span className="min-w-0">
+                <span className="block truncate text-sm font-medium text-zinc-900">
+                  {lead.name || lead.email.split("@")[0]}
+                </span>
+                <a href={`mailto:${lead.email}`} className="block truncate text-xs text-zinc-500 hover:underline">
+                  {lead.email}
+                </a>
+                <span className="mt-0.5 flex min-w-0 items-center gap-1.5 text-xs text-zinc-400">
+                  {lead.profileName ? (
+                    <>
+                      <Avatar name={lead.profileName} size="sm" src={photos.get(lead.profileId ?? "")} />
+                      <span className="shrink-0">{lead.profileName} ·</span>
+                    </>
+                  ) : null}
+                  <span className="truncate">{lead.source}</span>
+                </span>
+              </span>
+              <span className="text-right text-xs whitespace-nowrap text-zinc-500">
+                {weekdayShort(new Date(lead.capturedAt), timezone)} {dayMonth(new Date(lead.capturedAt), timezone)}
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
     </section>
   );
 }
@@ -124,6 +184,7 @@ export default async function ReportPage({ params }: PageProps<"/reports/[id]">)
     : shortRange(period, timezone);
   // Shown in the agency's timezone, whatever timezone the report's weeks were built in.
   const generated = formatTimestamp(report.generatedAt);
+  const emails = emailCount(data);
 
   return (
     <>
@@ -173,7 +234,9 @@ export default async function ReportPage({ params }: PageProps<"/reports/[id]">)
         </div>
       ) : null}
 
-      <div className="mb-8 grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-5">
+      <div
+        className={`mb-8 grid grid-cols-2 gap-4 sm:grid-cols-3 ${emails === null ? "lg:grid-cols-5" : "lg:grid-cols-6"}`}
+      >
         {kpis.map(([label, metric]) => (
           <StatTile
             key={metric}
@@ -187,6 +250,9 @@ export default async function ReportPage({ params }: PageProps<"/reports/[id]">)
             }
           />
         ))}
+        {emails === null ? null : (
+          <StatTile label="Emails captured" value={emails} delta={previous ? change(emails, previous.emails) : null} />
+        )}
       </div>
 
       <div className="grid items-start gap-6 lg:grid-cols-[minmax(0,1fr)_400px]">
@@ -292,6 +358,8 @@ export default async function ReportPage({ params }: PageProps<"/reports/[id]">)
               </div>
             </section>
           ) : null}
+
+          {data.emails ? <CapturedEmails emails={data.emails} timezone={timezone} photos={photos} /> : null}
         </div>
 
         <aside className="order-first space-y-6 lg:order-none">

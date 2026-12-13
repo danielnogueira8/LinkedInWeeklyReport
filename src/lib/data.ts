@@ -29,6 +29,8 @@ const weekColumns = {
   generatedAt: reports.generatedAt,
   timezone: sql<string>`${reports.data}->>'timezone'`,
   totals: sql<ReportTotals>`${reports.data}->'totals'`,
+  /** Emails captured that week; null when no creator captured emails (or the report predates them). */
+  emails: sql<number | null>`jsonb_array_length(${reports.data}->'emails')`,
 };
 
 /** Clients with their recent weekly totals, for the overview table. */
