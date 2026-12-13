@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { normalizeAutomation, normalizePost } from "@/lib/leadshark";
+import { normalizeAutomation, normalizePost, type CapturedEmail } from "@/lib/leadshark";
 import { buildReportData } from "@/lib/report/build";
 import { previousWeek, reportToReplace, weeklySeries, weekSlots } from "@/lib/report/compare";
 import { renderReportPdf } from "@/lib/report/pdf";
@@ -451,5 +451,129 @@ describe("feed check", () => {
       ],
     });
     expect(data.feeds?.map((f) => f.items[0].leftOut)).toEqual([undefined, "Counted for Damon Millar"]);
+  });
+});
+
+describe("emails captured", () => {
+  const alex = { id: "p-alex", name: "Alex Olim" };
+  const sam = { id: "p-sam", name: "Sam Lee" };
+  const captured = (email: string, iso: string, source = "Playbook (cover image)"): CapturedEmail => ({
+    email,
+    name: email.split("@")[0],
+    capturedAt: new Date(iso),
+    source,
+  });
+  const alexEmails = [
+    captured("ahmed@example.com", "2026-10-07T10:00:00Z"),
+    // The same person again, on another page: counted once, at their first sign-up.
+    captured("ahmed@example.com", "2026-10-09T10:00:00Z", "UGC checklist"),
+    captured("sajid@example.com", "2026-10-12T18:00:00Z", "UGC checklist"),
+    // Outside the period on both sides.
+    captured("early@example.com", "2026-10-05T23:59:00Z"),
+    captured("late@example.com", "2026-10-13T00:00:00Z"),
+  ];
+
+  it("counts each email once in the period, newest first, and adds a line to the report", () => {
+    const data = buildReportData({
+      period,
+      timezone: "UTC",
+      sources: [{ profile: alex, posts, automations, emails: alexEmails }],
+    });
+    expect(data.emails).toEqual([
+      { email: "sajid@example.com", name: "sajid", capturedAt: "2026-10-12T18:00:00.000Z", source: "UGC checklist" },
+      {
+        email: "ahmed@example.com",
+        name: "ahmed",
+        capturedAt: "2026-10-07T10:00:00.000Z",
+        source: "Playbook (cover image)",
+      },
+    ]);
+    const text = renderReportText({ clientName: "Alex Olim", period, data, highlights: "" });
+    expect(text).toContain("DMs sent: 251 (198 first DMs + 53 follow-ups)\nEmails captured: 2\n\nTop 3 posts:");
+  });
+
+  it("says 0 for a creator who captures emails but got none, and nothing for one who doesn't capture any", () => {
+    const none = buildReportData({
+      period,
+      timezone: "UTC",
+      sources: [{ profile: alex, posts, automations, emails: [] }],
+    });
+    expect(none.emails).toEqual([]);
+    expect(renderReportText({ clientName: "Alex Olim", period, data: none, highlights: "" })).toContain(
+      "Emails captured: 0",
+    );
+    const notSetUp = buildReportData({
+      period,
+      timezone: "UTC",
+      sources: [{ profile: alex, posts, automations, emails: null }],
+    });
+    expect(notSetUp.emails).toBeUndefined();
+    expect(renderReportText({ clientName: "Alex Olim", period, data: notSetUp, highlights: "" })).not.toContain(
+      "Emails captured",
+    );
+  });
+
+  it("adds both creators' emails on a joint report, and says whose each one was", () => {
+    const joint = buildReportData({
+      period,
+      timezone: "UTC",
+      sources: [
+        { profile: alex, posts: posts.slice(0, 4), automations, emails: alexEmails },
+        // Signed up to both creators' lead magnets: it counts for each.
+        {
+          profile: sam,
+          posts: posts.slice(4),
+          automations,
+          emails: [captured("ahmed@example.com", "2026-10-08T10:00:00Z")],
+        },
+      ],
+    });
+    expect(joint.emails?.map((lead) => [lead.profileName, lead.email])).toEqual([
+      ["Alex Olim", "sajid@example.com"],
+      ["Sam Lee", "ahmed@example.com"],
+      ["Alex Olim", "ahmed@example.com"],
+    ]);
+    expect(joint.creators?.map((creator) => [creator.name, creator.emails])).toEqual([
+      ["Alex Olim", 2],
+      ["Sam Lee", 1],
+    ]);
+    const text = renderReportText({ clientName: "Alex Olim & Sam Lee", period, data: joint, highlights: "" });
+    expect(text).toContain("Emails captured: 3\n");
+    expect(text).toContain("- Alex Olim: 44,306 impressions · 389 comments · 206 DMs · 2 emails captured");
+    expect(text).toContain("- Sam Lee: 2,784 impressions · 27 comments · 45 DMs · 1 email captured");
+  });
+
+  it("only counts the creators who capture emails, and still reports them in a week without posts", async () => {
+    const quiet = buildReportData({
+      period,
+      timezone: "UTC",
+      sources: [
+        { profile: alex, posts: [], automations: [], emails: alexEmails },
+        { profile: sam, posts: [], automations: [], emails: null },
+      ],
+    });
+    expect(quiet.creators?.map((creator) => creator.emails)).toEqual([2, undefined]);
+    expect(renderReportText({ clientName: "Alex Olim & Sam Lee", period, data: quiet, highlights: "" })).toBe(
+      [
+        "Performance report · Alex Olim & Sam Lee",
+        "Tue 6 Oct to Tue 13 Oct 2026",
+        "",
+        "No posts were published in this period.",
+        "",
+        "Emails captured: 2",
+      ].join("\n"),
+    );
+    const pdf = await renderReportPdf({
+      clientName: "Alex Olim",
+      period,
+      data: buildReportData({
+        period,
+        timezone: "UTC",
+        sources: [{ profile: alex, posts, automations, emails: alexEmails }],
+      }),
+      highlights: "",
+      generatedAt: new Date("2026-10-13T07:00:00Z"),
+    });
+    expect(pdf.subarray(0, 5).toString()).toBe("%PDF-");
   });
 });

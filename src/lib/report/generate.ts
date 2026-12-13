@@ -6,6 +6,7 @@ import {
   isOwnPost,
   LeadSharkError,
   listAutomations,
+  listCapturedEmails,
   listPostsSince,
   otherKeyOwner,
   type LeadSharkPost,
@@ -24,12 +25,16 @@ async function fetchSource(
   const whose = joint ? ` for ${profile.name}` : "";
 
   try {
-    const [postsResult, automations] = await Promise.all([
+    const [postsResult, automations, emails] = await Promise.all([
       listPostsSince(apiKey, period.start, (post) => isOwnPost(post, profile)),
       listAutomations(apiKey).catch((err: unknown) => {
         if (err instanceof LeadSharkError && err.isAuthError) throw err;
         warnings.push(`Couldn't load automation stats${whose}, so DM counts are missing (${(err as Error).message}).`);
         return [];
+      }),
+      listCapturedEmails(apiKey, period.start).catch((err: unknown) => {
+        warnings.push(`Couldn't load captured emails${whose}, so they're left out (${(err as Error).message}).`);
+        return null;
       }),
     ]);
     const other = otherKeyOwner(postsResult.posts, profile);
@@ -77,7 +82,7 @@ async function fetchSource(
             : { leftOut: post.isRepost ? "Repost" : `By ${post.author?.handle ?? "someone else"}` }),
         })),
     };
-    return { profile: { id: profile.id, name: profile.name }, posts, automations, feed };
+    return { profile: { id: profile.id, name: profile.name }, posts, automations, feed, emails };
   } catch (err) {
     // Say whose key failed when there's more than one.
     if (err instanceof LeadSharkError && joint) throw new LeadSharkError(err.message, err.status, profile.name);

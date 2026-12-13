@@ -1,6 +1,6 @@
 import { Document, Font, Link, Page, StyleSheet, Text, View, renderToBuffer } from "@react-pdf/renderer";
 import { formatPeriod, reportTimezone, type Period } from "@/lib/period";
-import { isJoint, type ReportData } from "@/lib/report/build";
+import { emailCount, isJoint, type ReportData } from "@/lib/report/build";
 import {
   creatorStatsLine,
   formatNumber,
@@ -39,6 +39,7 @@ const styles = StyleSheet.create({
   kpiLabel: { fontSize: 8, color: colors.muted, textTransform: "uppercase", letterSpacing: 0.8 },
   kpiValue: { fontSize: 16, fontFamily: "Helvetica-Bold", marginTop: 4, lineHeight: 1.2 },
   kpiSub: { fontSize: 7.5, color: colors.muted, marginTop: 3, lineHeight: 1.3 },
+  kpiRow: { marginTop: 8 },
   sectionTitle: { fontSize: 12, fontFamily: "Helvetica-Bold", marginTop: 26, marginBottom: 10 },
   post: { flexDirection: "row", gap: 10, paddingVertical: 10, borderBottomWidth: 1, borderBottomColor: colors.border },
   postRank: {
@@ -119,6 +120,7 @@ function ReportDocument({ clientName, period, data, highlights, agencyName, gene
   const { totals, timezone } = data;
   const top = topPosts(data);
   const blocks = parseHighlights(highlights);
+  const emails = emailCount(data);
   const dmBreakdown =
     totals.firstDms > 0 && totals.followUps > 0
       ? `${formatNumber(totals.firstDms)} first + ${formatNumber(totals.followUps)} follow-ups`
@@ -133,16 +135,35 @@ function ReportDocument({ clientName, period, data, highlights, agencyName, gene
         <View style={styles.rule} />
 
         {data.posts.length === 0 ? (
-          <Text style={styles.empty}>No posts were published in this period.</Text>
+          <>
+            <Text style={styles.empty}>No posts were published in this period.</Text>
+            {emails ? <Text style={styles.empty}>Emails captured: {formatNumber(emails)}</Text> : null}
+          </>
         ) : (
           <>
-            <View style={styles.kpis}>
-              <Kpi label="Impressions" value={totals.impressions} />
-              <Kpi label="Reactions" value={totals.reactions} />
-              <Kpi label="Comments" value={totals.comments} />
-              <Kpi label="Reposts" value={totals.reposts} />
-              <Kpi label="DMs sent" value={totals.firstDms + totals.followUps} sub={dmBreakdown} />
-            </View>
+            {emails === null ? (
+              <View style={styles.kpis}>
+                <Kpi label="Impressions" value={totals.impressions} />
+                <Kpi label="Reactions" value={totals.reactions} />
+                <Kpi label="Comments" value={totals.comments} />
+                <Kpi label="Reposts" value={totals.reposts} />
+                <Kpi label="DMs sent" value={totals.firstDms + totals.followUps} sub={dmBreakdown} />
+              </View>
+            ) : (
+              // Two rows of three: six across leaves no room for "IMPRESSIONS".
+              <>
+                <View style={styles.kpis}>
+                  <Kpi label="Impressions" value={totals.impressions} />
+                  <Kpi label="Reactions" value={totals.reactions} />
+                  <Kpi label="Comments" value={totals.comments} />
+                </View>
+                <View style={[styles.kpis, styles.kpiRow]}>
+                  <Kpi label="Reposts" value={totals.reposts} />
+                  <Kpi label="DMs sent" value={totals.firstDms + totals.followUps} sub={dmBreakdown} />
+                  <Kpi label="Emails captured" value={emails} />
+                </View>
+              </>
+            )}
 
             {isJoint(data) ? (
               <View>
@@ -150,7 +171,7 @@ function ReportDocument({ clientName, period, data, highlights, agencyName, gene
                 {data.creators!.map((creator) => (
                   <View key={creator.id} style={styles.creator} wrap={false}>
                     <Text style={styles.creatorName}>{pdfSafe(creator.name)}</Text>
-                    <Text style={styles.creatorStats}>{creatorStatsLine(creator.totals)}</Text>
+                    <Text style={styles.creatorStats}>{creatorStatsLine(creator)}</Text>
                   </View>
                 ))}
               </View>
