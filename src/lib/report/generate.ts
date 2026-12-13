@@ -33,7 +33,11 @@ async function fetchSource(
         return [];
       }),
       listCapturedEmails(apiKey, period.start).catch((err: unknown) => {
-        warnings.push(`Couldn't load captured emails${whose}, so they're left out (${(err as Error).message}).`);
+        warnings.push(
+          err instanceof LeadSharkError && err.isPlanGated
+            ? `Emails captured aren't included${whose}: LeadShark only shares lead page data on its Pro+ and Apex plans, and this key's account isn't on one.`
+            : `Couldn't load captured emails${whose}, so they're left out (${(err as Error).message}).`,
+        );
         return null;
       }),
     ]);

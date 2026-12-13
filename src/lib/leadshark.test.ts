@@ -617,7 +617,7 @@ describe("captured emails", () => {
     expect(Object.fromEntries(events.searchParams)).toEqual({ limit: "100", event_type: "email_capture", page: "1" });
   });
 
-  it("is null for an account with nothing that captures emails, or without the plan for pages", async () => {
+  it("is null for an account with nothing that captures emails, or a plain 403", async () => {
     route({
       "/api/v1/pages": { pages: [], pagination: onePage(0) },
       "/api/v1/links": { links: [{ slug: "open", requires_email: false }], pagination: onePage(1) },
@@ -626,9 +626,27 @@ describe("captured emails", () => {
 
     vi.stubGlobal(
       "fetch",
-      vi.fn(async () => new Response(JSON.stringify({ error: "Pro+ only" }), { status: 403 })),
+      vi.fn(async () => new Response(JSON.stringify({ error: "Forbidden" }), { status: 403 })),
     );
     expect(await listCapturedEmails("key", since)).toBeNull();
+  });
+
+  it("says when the account's plan doesn't include lead pages", async () => {
+    // LeadShark's answer to a key whose account isn't on Pro+ or Apex.
+    const planRequired = {
+      error: "This API requires a LeadShark Pro+ or Apex subscription",
+      details: { upgrade_url: "https://apex.leadshark.io/dashboard/settings" },
+      code: "plan_required",
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify(planRequired), { status: 403 })),
+    );
+    await expect(listCapturedEmails("key", since)).rejects.toMatchObject({
+      status: 403,
+      code: "plan_required",
+      isPlanGated: true,
+    });
   });
 
   it("fails on anything else, so the report can say the emails are missing", async () => {

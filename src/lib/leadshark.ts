@@ -53,6 +53,8 @@ export class LeadSharkError extends Error {
     readonly creator?: string,
     /** On a 429, how long LeadShark asked us to wait, when it said. */
     readonly retryAfterSeconds?: number,
+    /** LeadShark's own error code, like "plan_required". */
+    readonly code?: string,
   ) {
     super(creator ? `${message} (${creator})` : message);
     this.name = "LeadSharkError";
@@ -60,6 +62,11 @@ export class LeadSharkError extends Error {
 
   get isAuthError() {
     return this.status === 401 || this.status === 403;
+  }
+
+  /** The key works, but the account's plan doesn't include this (lead pages need Pro+ or Apex). */
+  get isPlanGated() {
+    return this.status === 403 && this.code === "plan_required";
   }
 
   /** Over LeadShark's limits: 250 requests an hour per key, 100 a minute, 6,000 a day. */
@@ -138,7 +145,8 @@ async function request(
               wait === undefined ? "in a few minutes" : `in ${Math.max(1, Math.ceil(wait / 60))} min`
             }`
           : `LeadShark returned ${res.status}${typeof detail === "string" ? `: ${detail}` : ""}`;
-    throw new LeadSharkError(message, res.status, undefined, wait);
+    const code = isObject(data) && typeof data.code === "string" ? data.code : undefined;
+    throw new LeadSharkError(message, res.status, undefined, wait, code);
   }
   return data;
 }
@@ -616,14 +624,19 @@ export function normalizeCapturedEmail(raw: unknown, source: string): CapturedEm
 }
 
 /**
- * What `read` returns, or `fallback` when there's nothing to read: a key without the plan for
- * pages and links, or a page or link deleted since it was listed. Anything else still throws.
+ * What `read` returns, or `fallback` when there's nothing to read, like a page or link deleted
+ * since it was listed. Anything else still throws, a plan without lead pages included, so the
+ * report can say why its emails are missing.
  */
 async function orIfMissing<T>(read: Promise<T>, fallback: T): Promise<T> {
   try {
     return await read;
   } catch (err) {
-    if (err instanceof LeadSharkError && (err.status === 401 || err.status === 403 || err.status === 404)) {
+    if (
+      err instanceof LeadSharkError &&
+      !err.isPlanGated &&
+      (err.status === 401 || err.status === 403 || err.status === 404)
+    ) {
       return fallback;
     }
     throw err;
